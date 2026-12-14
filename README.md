@@ -1,50 +1,42 @@
-# Support Ticket Triage — n8n system
+# Support Ticket Triage (n8n)
 
-Production-shaped support triage built from real support-operations
-experience (queue routing, SLA discipline, fraud escalation, lead
-alerting), implemented as three n8n workflows plus a tested logic core.
+A support-ticket triage system I built in n8n, based on the kind of
+operations work I did at Wolt: routing tickets to queues, SLA
+deadlines, alerting leads on urgent cases.
 
-## Architecture
+## How it works
 
-**01-main-triage-v2** — signed webhook intake (HMAC-SHA256 over raw
-body, timing-safe compare) -> deterministic validation + keyword
-classification -> Claude AI classification merged under a safety rule
-(AI may raise priority, never lower a rules-urgent ticket; AI failure
-falls back to rules) -> idempotent Postgres upsert
-(`ON CONFLICT ticket_id`, redelivered webhooks update, never duplicate)
--> urgent tickets alert Slack, caller gets 202 with the routing
-decision, invalid payloads get 400 with errors.
+Three workflows:
 
-**02-sla-watchdog** — every 15 minutes: open tickets from Postgres,
-flag those within 10 minutes of SLA breach, escalate to Slack.
+1. **Main triage** — a webhook receives a ticket. The call must be
+   signed (HMAC), otherwise it's rejected with 401. The ticket is
+   validated and classified into a queue (fraud-review, billing,
+   technical, account, general) with a priority and SLA deadline.
+   Classification is keyword rules, with an optional AI step that can
+   raise priority but never lower an urgent rules verdict. The ticket
+   is saved to Postgres (Supabase) with an upsert, so sending the same
+   ticket twice updates one row instead of creating duplicates.
+   Urgent tickets post an alert to Slack. The caller gets a 202
+   response with the routing decision.
+2. **SLA watchdog** — runs every 15 minutes, checks open tickets, and
+   posts to Slack when one is close to breaching its SLA.
+3. **Error handler** — if the main workflow fails, this posts the
+   failure to Slack.
 
-**03-error-handler** — error trigger -> Slack failure alert with
-workflow name, failing node, and error message. Set as the Error
-Workflow in the main workflow's settings.
+The classification logic also lives in `src/triage.js` with unit
+tests (`npm test`), so it can be tested outside n8n.
 
-**src/triage.js + test/** — the classification/SLA/digest logic as a
-plain module with 7 unit tests (`npm test`), CI via GitHub Actions.
-The n8n Code nodes run the same logic; the module is what makes it
-testable outside the canvas.
+## What I verified live
 
-## Honest status
+- Signed urgent ticket: classified, saved, Slack alert, 202 response
+- Same ticket sent again: still one row in the database
+- Forged signature: 401, nothing saved, no alert
+- Watchdog: escalated the urgent ticket as it neared SLA breach
 
-- Logic core: implemented and unit-tested (7/7 passing), CI on push.
-- v2 executed live in n8n Cloud against Supabase Postgres and Slack,
-  all three workflows published. Verified live: signed urgent ticket
-  classified/persisted/alerted with 202 response; duplicate ticket
-  updated one row (idempotent); forged signature rejected with 401
-  and nothing persisted; SLA watchdog escalated the breaching ticket.
-- AI node runs with On Error: Continue; without an Anthropic key the
-  rules fallback carries classification (by design).
-- To run it yourself attach your own credentials in n8n: Postgres
-  (run schema.sql first), Slack, optional Anthropic API key, and set
-  the webhook secret in the Verify node. No secrets in this repo.
+## Running it yourself
 
-## Design decisions worth asking about
-
-- Why rules *and* AI? Rules are the safety floor for fraud/urgent;
-  AI adds nuance. The merge rule prevents a model downgrade.
-- Why upsert? Webhook senders retry; intake must be idempotent.
-- Why a watchdog separate from intake? SLA breach is a time problem,
-  not an event problem.
+Import the three files in `workflows/` into n8n, run `schema.sql`
+on a Postgres database, and attach your own Postgres and Slack
+credentials. Set your webhook secret in the Verify node. The AI
+classification node is optional — without an API key it fails over
+to the rules.
