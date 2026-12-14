@@ -1,0 +1,30 @@
+[
+  {
+    "ticket_id": "T-1001",
+    "channel": "chat",
+    "subject": "Unauthorized charge on my card",
+    "message": "I see a charge I did not make, possible fraud",
+    "customer_email": "a@example.com"
+  },
+  {
+    "ticket_id": "T-1002",
+    "channel": "email",
+    "subject": "Refund for double charge",
+    "message": "I was charged twice for my subscription",
+    "customer_email": "b@example.com"
+  },
+  {
+    "ticket_id": "T-1003",
+    "channel": "chat",
+    "subject": "App crash on login",
+    "message": "Error every time I try to log in",
+    "customer_email": "c@example.com"
+  },
+  {
+    "ticket_id": "T-1004",
+    "channel": "email",
+    "subject": "Hello",
+    "message": "Just a general question",
+    "customer_email": "not-an-email"
+  }
+]
