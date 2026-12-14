@@ -1,0 +1,378 @@
+{
+  "name": "Support Triage v2 - signed intake, AI+rules, persistence, alerting",
+  "nodes": [
+    {
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "support-triage",
+        "responseMode": "responseNode",
+        "options": {
+          "rawBody": true
+        }
+      },
+      "id": "16f95684-a405-4cfc-8395-d228e7742244",
+      "name": "Ticket Webhook (signed)",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "notes": "Raw body ON so HMAC is computed over exact bytes."
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// Verify HMAC-SHA256 signature over the raw body.\n// Sender signs with the shared secret; unsigned/forged calls are dropped.\nconst crypto = require('crypto');\nconst SECRET = $env.TRIAGE_WEBHOOK_SECRET;\nif (!SECRET) throw new Error('TRIAGE_WEBHOOK_SECRET not configured');\nconst item = $input.first();\nconst signature = item.json.headers['x-signature'] ?? '';\nconst rawBody = Buffer.from(item.binary.data.data, 'base64');\nconst expected = 'sha256=' + crypto.createHmac('sha256', SECRET).update(rawBody).digest('hex');\nconst a = Buffer.from(signature), b = Buffer.from(expected);\nif (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {\n  throw new Error('Invalid webhook signature - dropping event');\n}\nreturn [{ json: JSON.parse(rawBody.toString('utf8')) }];\n"
+      },
+      "id": "e010de06-ef91-4846-a649-5ccc8957f6c8",
+      "name": "Verify HMAC Signature",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// Support ticket triage: validate, classify, assign SLA + queue.\n// Mirrors the logic Ran built for support operations at Wolt,\n// rebuilt as a portable n8n workflow with no vendor lock-in.\nconst body = $input.first().json.body ?? $input.first().json;\nconst errors = [];\nfor (const f of ['ticket_id','channel','subject','message','customer_email']) {\n  if (!body[f] || String(body[f]).trim() === '') errors.push(`missing ${f}`);\n}\nif (body.customer_email && !/^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$/.test(body.customer_email)) {\n  errors.push('invalid customer_email');\n}\nconst text = `${body.subject ?? ''} ${body.message ?? ''}`.toLowerCase();\nconst rules = [\n  { queue: 'fraud-review', priority: 'urgent', sla_minutes: 15,\n    words: ['fraud','unauthorized','stolen card','chargeback','account hacked'] },\n  { queue: 'billing', priority: 'high', sla_minutes: 60,\n    words: ['refund','charged twice','invoice','payment failed','subscription'] },\n  { queue: 'technical', priority: 'high', sla_minutes: 60,\n    words: ['error','crash','not loading','bug','login','password reset'] },\n  { queue: 'account', priority: 'normal', sla_minutes: 240,\n    words: ['change email','update address','close account','verify identity'] },\n];\nlet match = { queue: 'general', priority: 'normal', sla_minutes: 480 };\nfor (const r of rules) {\n  if (r.words.some(w => text.includes(w))) { match = r; break; }\n}\nconst now = new Date();\nconst slaDue = new Date(now.getTime() + match.sla_minutes * 60000);\nreturn [{ json: {\n  valid: errors.length === 0,\n  errors,\n  ticket_id: body.ticket_id ?? null,\n  channel: body.channel ?? null,\n  customer_email: body.customer_email ?? null,\n  queue: match.queue,\n  priority: match.priority,\n  sla_minutes: match.sla_minutes,\n  sla_due_at: slaDue.toISOString(),\n  received_at: now.toISOString(),\n  alert_lead: match.priority === 'urgent',\n  summary: `[${match.priority.toUpperCase()}] ${body.subject ?? '(no subject)'} -> ${match.queue}, SLA ${match.sla_minutes}m`,\n}}];\n"
+      },
+      "id": "f83790a0-4932-47f5-933e-50ada0e41976",
+      "name": "Validate + Classify (rules)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "60590104-0e7f-4489-a8d1-e2c39897d8ed",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "2babb13d-e06f-473d-9ef9-41a7868f6594",
+      "name": "Valid Ticket?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        720,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.anthropic.com/v1/messages",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "x-api-key",
+              "value": "={{ $env.ANTHROPIC_API_KEY }}"
+            },
+            {
+              "name": "anthropic-version",
+              "value": "2023-06-01"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "jsonBody": "={{ JSON.stringify({ model: 'claude-sonnet-4-5', max_tokens: 200, messages: [{ role: 'user', content: 'Classify this support ticket. Reply ONLY JSON {\"queue\":\"fraud-review|billing|technical|account|general\",\"priority\":\"urgent|high|normal\"}. Subject: ' + $json.subject + ' Message: ' + $json.message }] }) }}",
+        "options": {
+          "timeout": 15000
+        }
+      },
+      "id": "decc3dd8-cc2e-4454-bf01-41a8fa9bd362",
+      "name": "Claude Classify (AI)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        960,
+        180
+      ],
+      "notes": "Attach Anthropic credential / set ANTHROPIC_API_KEY. On failure the merge node falls back to rules."
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// Merge AI verdict with deterministic rules. AI may raise priority,\n// never lower a rules-urgent ticket. If the AI call failed, rules stand.\nconst ticket = $('Validate + Classify (rules)').first().json;\nlet ai = null;\ntry {\n  const resp = $input.first().json;\n  const text = resp.content?.[0]?.text ?? '';\n  ai = JSON.parse(text);\n} catch (e) { ai = null; }\nconst RANK = { normal: 0, high: 1, urgent: 2 };\nif (ai && ai.queue && ai.priority in RANK && RANK[ai.priority] >= RANK[ticket.priority]) {\n  ticket.queue = ai.queue; ticket.priority = ai.priority;\n  ticket.matched_by = 'ai'; ticket.alert_lead = ai.priority === 'urgent';\n}\nreturn [{ json: ticket }];\n"
+      },
+      "id": "b7300fd9-ad3b-4ce4-9e47-60916dfe2ee1",
+      "name": "Merge AI + Rules",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1200,
+        180
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "INSERT INTO tickets (ticket_id, channel, customer_email, queue, priority, status, received_at, sla_due_at) VALUES ('{{ $json.ticket_id }}', '{{ $json.channel }}', '{{ $json.customer_email }}', '{{ $json.queue }}', '{{ $json.priority }}', 'open', '{{ $json.received_at }}', '{{ $json.sla_due_at }}') ON CONFLICT (ticket_id) DO UPDATE SET queue=EXCLUDED.queue, priority=EXCLUDED.priority, sla_due_at=EXCLUDED.sla_due_at RETURNING *;",
+        "options": {}
+      },
+      "id": "800150d0-c229-42dd-9d27-e164a5d57bbb",
+      "name": "Upsert Ticket (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        1440,
+        300
+      ],
+      "notes": "Idempotent upsert: redelivered webhooks update, never duplicate. Attach Postgres credential."
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict"
+          },
+          "conditions": [
+            {
+              "id": "5a68fc2b-abd1-4322-b672-2883cfe33dd6",
+              "leftValue": "={{ $json.priority === 'urgent' }}",
+              "rightValue": true,
+              "operator": {
+                "type": "boolean",
+                "operation": "equals"
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "id": "6e25a791-6485-4251-80a0-b2ace8e04416",
+      "name": "Urgent?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list"
+        },
+        "text": "=:rotating_light: URGENT ticket {{ $json.ticket_id }} -> {{ $json.queue }} | SLA due {{ $json.sla_due_at }} | {{ $json.customer_email }}",
+        "otherOptions": {}
+      },
+      "id": "7cb9abc5-926d-4180-9a18-2f73b04b5fdd",
+      "name": "Slack Lead Alert",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        1920,
+        180
+      ],
+      "notes": "Pick channel + attach Slack credential."
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ accepted: true, ticket_id: $json.ticket_id, queue: $json.queue, priority: $json.priority, sla_due_at: $json.sla_due_at }) }}",
+        "options": {
+          "responseCode": 202
+        }
+      },
+      "id": "49206bbe-5701-4511-bddf-e82de58cbf35",
+      "name": "Respond 202",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2160,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify({ accepted: false, errors: $json.errors }) }}",
+        "options": {
+          "responseCode": 400
+        }
+      },
+      "id": "d93c91bb-3807-4f31-b6a6-161e12ab6871",
+      "name": "Respond 400",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        960,
+        480
+      ]
+    },
+    {
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "{\"accepted\": false, \"error\": \"invalid signature\"}",
+        "options": {
+          "responseCode": 401
+        }
+      },
+      "id": "ede806b9-40d5-43c3-9bca-5bc63f7535e2",
+      "name": "Respond 401",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        480,
+        520
+      ]
+    }
+  ],
+  "connections": {
+    "Ticket Webhook (signed)": {
+      "main": [
+        [
+          {
+            "node": "Verify HMAC Signature",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Verify HMAC Signature": {
+      "main": [
+        [
+          {
+            "node": "Validate + Classify (rules)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 401",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Validate + Classify (rules)": {
+      "main": [
+        [
+          {
+            "node": "Valid Ticket?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Valid Ticket?": {
+      "main": [
+        [
+          {
+            "node": "Claude Classify (AI)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 400",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Claude Classify (AI)": {
+      "main": [
+        [
+          {
+            "node": "Merge AI + Rules",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge AI + Rules": {
+      "main": [
+        [
+          {
+            "node": "Upsert Ticket (Postgres)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Upsert Ticket (Postgres)": {
+      "main": [
+        [
+          {
+            "node": "Urgent?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Urgent?": {
+      "main": [
+        [
+          {
+            "node": "Slack Lead Alert",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Respond 202",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Slack Lead Alert": {
+      "main": [
+        [
+          {
+            "node": "Respond 202",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1",
+    "errorWorkflow": ""
+  },
+  "pinData": {}
+}
