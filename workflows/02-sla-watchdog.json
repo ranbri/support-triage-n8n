@@ -1,0 +1,116 @@
+{
+  "name": "Support Triage - SLA watchdog (15 min)",
+  "nodes": [
+    {
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "minutes",
+              "minutesInterval": 15
+            }
+          ]
+        }
+      },
+      "id": "df03a72c-c183-4366-8bfa-75d07141e4ee",
+      "name": "Every 15 Minutes",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "operation": "executeQuery",
+        "query": "SELECT * FROM tickets WHERE status='open' ORDER BY sla_due_at ASC;",
+        "options": {}
+      },
+      "id": "915f127b-c79a-4930-915f-43544a9ed692",
+      "name": "Open Tickets (Postgres)",
+      "type": "n8n-nodes-base.postgres",
+      "typeVersion": 2.5,
+      "position": [
+        260,
+        300
+      ],
+      "notes": "Attach Postgres credential."
+    },
+    {
+      "parameters": {
+        "jsCode": "\n// Flag open tickets within 10 minutes of SLA breach (or already breached).\nconst now = Date.now();\nreturn $input.all()\n  .map(i => ({ json: { ...i.json, minutes_left: Math.round((new Date(i.json.sla_due_at) - now) / 60000) } }))\n  .filter(i => i.json.minutes_left <= 10);\n"
+      },
+      "id": "09fe1691-4d08-4398-8b7d-2f05627f0b13",
+      "name": "SLA Breach Check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        520,
+        300
+      ]
+    },
+    {
+      "parameters": {
+        "resource": "message",
+        "operation": "post",
+        "select": "channel",
+        "channelId": {
+          "__rl": true,
+          "value": "",
+          "mode": "list"
+        },
+        "text": "=:warning: SLA risk: ticket {{ $json.ticket_id }} ({{ $json.queue }}/{{ $json.priority }}) {{ $json.minutes_left }} min left",
+        "otherOptions": {}
+      },
+      "id": "25db5d1a-ab61-4898-917e-94059b2aab76",
+      "name": "Slack Escalation",
+      "type": "n8n-nodes-base.slack",
+      "typeVersion": 2.2,
+      "position": [
+        780,
+        300
+      ],
+      "notes": "Pick channel + attach Slack credential."
+    }
+  ],
+  "connections": {
+    "Every 15 Minutes": {
+      "main": [
+        [
+          {
+            "node": "Open Tickets (Postgres)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Open Tickets (Postgres)": {
+      "main": [
+        [
+          {
+            "node": "SLA Breach Check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "SLA Breach Check": {
+      "main": [
+        [
+          {
+            "node": "Slack Escalation",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "settings": {
+    "executionOrder": "v1"
+  },
+  "pinData": {}
+}
